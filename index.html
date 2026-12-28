@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>麻糬接食物 Muchi Catch — WeCat5</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #2b2118;
+    font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    min-height: 100vh; color: #fff8ec; touch-action: none; overflow: hidden;
+  }
+  #wrap { position: relative; width: min(100vw, calc(100vh * 0.6667)); max-width: 520px; }
+  canvas { display: block; width: 100%; height: auto; border-radius: 14px; background: #fdf3df; }
+  #bar {
+    display: flex; gap: 8px; justify-content: center; padding: 10px 4px 2px;
+  }
+  #bar button {
+    background: #4a3826; color: #fff8ec; border: 1px solid #7a5c3a; border-radius: 999px;
+    padding: 7px 18px; font-size: 15px; cursor: pointer; font-family: inherit;
+  }
+  #bar button:active { background: #6b4f30; }
+  #hint { font-size: 13px; color: #cbb894; padding: 4px 0 8px; text-align: center; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="480" height="720"></canvas>
+  <div id="bar">
+    <button id="btnPause" type="button">暫停</button>
+    <button id="btnMute" type="button">聲音：開</button>
+    <button id="btnRestart" type="button">換貓／回選單</button>
+  </div>
+  <div id="hint">滑鼠移動／手指拖曳／← → 方向鍵移動麻糬，接住好吃的，躲開不能吃的！</div>
+</div>
+<script>
+"use strict";
+/* 麻糬接食物 Muchi Catch — WeCat5
+   Self-contained HTML5 game (no external assets), structured for YouTube Playables:
+   SDK calls are guarded so the same file runs standalone and inside Playables. */
+(function () {
+  var W = 480, H = 720, GROUND = 660;
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+
+  // ---------- Playables SDK (guarded; no-op when standalone) ----------
+  var yt = null;
+  function sdkReady() {
+    try {
+      if (window.ytgame && window.ytgame.game) {
+        yt = window.ytgame;
+        yt.game.firstFrameReady();
+        yt.game.gameReady();
+        if (yt.system && yt.system.onPause) yt.system.onPause(function () { setPaused(true); });
+        if (yt.system && yt.system.onResume) yt.system.onResume(function () { setPaused(false); });
+        if (yt.system && yt.system.onAudioEnabledChange) {
+          yt.system.onAudioEnabledChange(function (on) { muted = !on; updateMuteBtn(); });
+        }
+      }
+    } catch (e) { /* standalone mode */ }
+  }
+
+  // ---------- Item catalog ----------
+  // cat: fav=主角愛吃, food=普通可吃, meh=不愛吃, special=特殊, bad=不可吃
+  var CATALOG = [
+    // 主角愛吃 +30
+    { e: "🍗", cat: "fav", score: 30, w: 6, label: "雞腿" },
+    { e: "🐟", cat: "fav", score: 30, w: 6, label: "魚" },
+    { e: "🦐", cat: "fav", score: 30, w: 4, label: "蝦子" },
+    { e: "🍤", cat: "fav", score: 35, w: 3, label: "炸蝦" },
+    // 普通可吃 +10
+    { e: "🍎", cat: "food", score: 10, w: 6, label: "蘋果" },
+    { e: "🧀", cat: "food", score: 12, w: 5, label: "起司" },
+    { e: "🍞", cat: "food", score: 10, w: 5, label: "麵包" },
+    { e: "🥛", cat: "food", score: 12, w: 4, label: "牛奶" },
+    { e: "🍙", cat: "food", score: 12, w: 4, label: "飯糰" },
+    { e: "🍰", cat: "food", score: 15, w: 3, label: "蛋糕" },
+    // 不愛吃但可吃 +5
+    { e: "🥕", cat: "meh", score: 5, w: 4, label: "紅蘿蔔" },
+    { e: "🥦", cat: "meh", score: 5, w: 4, label: "花椰菜" },
+    { e: "🍋", cat: "meh", score: 5, w: 3, label: "檸檬" },
+    // 特殊
+    { e: "⭐", cat: "special", score: 50, w: 2, label: "星星", effect: "star" },
+    { e: "❤️", cat: "special", score: 0, w: 1, label: "愛心", effect: "heart" },
+    // 不可吃：懲罰
+    { e: "🧊", cat: "bad", score: -10, w: 3, label: "冰塊", effect: "freeze", lv: 1 },
+    { e: "🔋", cat: "bad", score: -20, w: 3, label: "電池", effect: "shock", lv: 2 },
+    { e: "🧱", cat: "bad", score: -15, w: 3, label: "磚頭", effect: "smash", lv: 1 },
+    { e: "🧅", cat: "bad", score: 0, w: 2, label: "洋蔥（貓有毒！）", effect: "faint", lv: 3 },
+    { e: "🍫", cat: "bad", score: 0, w: 2, label: "巧克力（貓有毒！）", effect: "faint", lv: 3 },
+    { e: "🌶️", cat: "bad", score: -5, w: 3, label: "辣椒", effect: "spicy", lv: 2 },
+    { e: "🧦", cat: "bad", score: -10, w: 2, label: "臭襪子", effect: "dizzy", lv: 3 }
+  ];
+  function pickItem() {
+    var pool = CATALOG.filter(function (i) { return !i.lv || i.lv <= level; });
+    var badBoost = 1 + Math.min(1.6, (level - 1) * 0.35); // higher level = more hazards
+    var total = pool.reduce(function (s, i) { return s + i.w * (i.cat === "bad" ? badBoost : 1); }, 0);
+    var r = Math.random() * total;
+    for (var i = 0; i < pool.length; i++) {
+      r -= pool[i].w * (pool[i].cat === "bad" ? badBoost : 1);
+      if (r <= 0) return pool[i];
+    }
+    return pool[0];
+  }
+
+  // ---------- Characters (WeCat5) ----------
+  var CHARACTERS = [
+    { id: "muchi", name: "麻糬", trait1: "接取範圍最大", trait2: "最愛分數 x1.5",
+      catchHalf: 54, speed: 1100, stunMul: 1, startLives: 3,
+      fur: "#f3e2c2", furLight: "#f8ecd2", furDark: "#e8cf9f", belly: "#fffaf0",
+      eye: "#e8a33d", nose: "#e88ca0", whisker: "rgba(160,130,95,0.8)",
+      tongue: true, slim: 1, earTall: 1, muzzleWhite: false, socks: false },
+    { id: "xiancao", name: "仙草", trait1: "移動最快", trait2: "僵直減半・範圍小",
+      catchHalf: 34, speed: 1550, stunMul: 0.5, startLives: 3,
+      fur: "#333338", furLight: "#3d3d44", furDark: "#232328", belly: "#45454d",
+      eye: "#e8c33d", nose: "#1c1c20", whisker: "rgba(255,255,255,0.85)",
+      tongue: false, slim: 0.84, earTall: 1.35, muzzleWhite: false, socks: false },
+    { id: "fenyuan", name: "粉圓", trait1: "生命+1・漏接保連擊", trait2: "最愛分數打折",
+      catchHalf: 42, speed: 950, stunMul: 1, startLives: 4,
+      fur: "#333338", furLight: "#3d3d44", furDark: "#232328", belly: "#ffffff",
+      eye: "#a8c93d", nose: "#e88ca0", whisker: "rgba(255,255,255,0.85)",
+      tongue: false, slim: 0.92, earTall: 1.15, muzzleWhite: true, socks: true }
+  ];
+  var character = CHARACTERS[0];
+
+  // ---------- State ----------
+  var state = "menu"; // menu | playing | over
+  var paused = false, muted = false;
+  var score = 0, combo = 0, bestCombo = 0, lives = 3, caught = 0, elapsed = 0;
+  var level = 1, feverUntil = 0, bannerText = "", bannerUntil = 0;
+  var LEVEL_STEP = 350, MOUTH_Y = GROUND - 84;
+  var best = 0; // session best; Playables build will use SDK cloud save
+  var items = [], particles = [], popups = [];
+  var spawnTimer = 0;
+  var cat = { x: W / 2, targetX: W / 2, vx: 0, expr: "normal", exprUntil: 0, stunUntil: 0, spicyUntil: 0, squash: 0 };
+  var keys = {};
+  var lastTs = 0;
+
+  function now() { return elapsed; }
+  function setExpr(expr, dur) { cat.expr = expr; cat.exprUntil = now() + dur; }
+
+  // ---------- Sound (synthesized, no assets) ----------
+  var audioCtx = null;
+  function beep(freq, dur, type, vol, slideTo) {
+    if (muted) return;
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = type || "sine"; o.frequency.value = freq;
+      if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, audioCtx.currentTime + dur);
+      g.gain.value = vol || 0.12;
+      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(); o.stop(audioCtx.currentTime + dur);
+    } catch (e) {}
+  }
+  function sfx(kind) {
+    if (kind === "fav") { beep(880, 0.12, "sine", 0.14); setTimeout(function () { beep(1320, 0.16, "sine", 0.14); }, 70); }
+    else if (kind === "food") beep(660, 0.1, "sine", 0.11, 880);
+    else if (kind === "meh") beep(330, 0.14, "triangle", 0.1, 262);
+    else if (kind === "star") { [1046, 1318, 1568].forEach(function (f, i) { setTimeout(function () { beep(f, 0.14, "sine", 0.12); }, i * 60); }); }
+    else if (kind === "heart") beep(784, 0.2, "sine", 0.13, 1046);
+    else if (kind === "freeze") beep(1568, 0.3, "sine", 0.1, 523);
+    else if (kind === "shock") beep(1400, 0.25, "sawtooth", 0.08, 200);
+    else if (kind === "smash") beep(120, 0.25, "square", 0.14, 50);
+    else if (kind === "faint") beep(523, 0.5, "sine", 0.12, 131);
+    else if (kind === "spicy") beep(500, 0.3, "sawtooth", 0.07, 1500);
+    else if (kind === "dizzy") beep(400, 0.35, "triangle", 0.1, 300);
+    else if (kind === "over") { [392, 330, 262].forEach(function (f, i) { setTimeout(function () { beep(f, 0.3, "triangle", 0.12); }, i * 220); }); }
+  }
+
+  // ---------- Game flow ----------
+  function reset() {
+    score = 0; combo = 0; bestCombo = 0; lives = character.startLives; caught = 0; elapsed = 0;
+    level = 1; feverUntil = 0; bannerText = ""; bannerUntil = 0;
+    items = []; particles = []; popups = []; spawnTimer = 0.4;
+    cat.x = W / 2; cat.targetX = W / 2; cat.expr = "normal"; cat.exprUntil = 0;
+    cat.stunUntil = 0; cat.spicyUntil = 0; cat.squash = 0;
+  }
+  function startGame() { reset(); state = "playing"; paused = false; updatePauseBtn(); }
+  function gameOver() {
+    state = "over"; sfx("over");
+    if (score > best) best = score;
+    if (yt && yt.engagement && yt.engagement.sendScore) { try { yt.engagement.sendScore(score); } catch (e) {} }
+  }
+  function setPaused(p) {
+    if (state !== "playing") return;
+    paused = p; updatePauseBtn();
+  }
+
+  function addPopup(x, y, text, color) {
+    popups.push({ x: x, y: y, text: text, color: color, t: 0 });
+  }
+  function burst(x, y, emoji, n) {
+    for (var i = 0; i < n; i++) {
+      particles.push({
+        x: x, y: y, vx: (Math.random() - 0.5) * 220, vy: -Math.random() * 200 - 40,
+        t: 0, life: 0.7 + Math.random() * 0.4, e: emoji, size: 14 + Math.random() * 12
+      });
+    }
+  }
+
+  function catchItem(it) {
+    var mouthY = MOUTH_Y;
+    caught++;
+    if (it.cat === "fav" || it.cat === "food" || it.cat === "meh" || it.cat === "special") {
+      combo++; if (combo > bestCombo) bestCombo = combo;
+      if (combo === 15 && now() >= feverUntil) {
+        feverUntil = now() + 8; bannerText = "🔥 FEVER！雙倍分 8 秒"; bannerUntil = now() + 1.6; sfx("star");
+      }
+      var bonus = Math.min(combo, 20);
+      var pts = it.score > 0 ? it.score + bonus : it.score;
+      if (character.id === "muchi" && it.cat === "fav") pts = Math.round(pts * 1.5);
+      if (character.id === "fenyuan" && it.cat === "fav") pts = Math.round(pts * 0.7);
+      if (now() < feverUntil && pts > 0) pts *= 2;
+      score += pts;
+      if (it.cat === "fav") { setExpr("love", 0.9); burst(cat.x, mouthY, "💗", 5); sfx("fav"); addPopup(cat.x, mouthY - 60, "最愛！" + it.label + " +" + pts, "#e2557a"); }
+      else if (it.cat === "food") { setExpr("happy", 0.6); sfx("food"); addPopup(cat.x, mouthY - 60, it.label + " +" + pts, "#5a8f3e"); }
+      else if (it.cat === "meh") { setExpr("meh", 0.7); sfx("meh"); addPopup(cat.x, mouthY - 60, "嗯…" + it.label + " +" + pts, "#8a7a5a"); }
+      else if (it.effect === "star") { setExpr("star", 0.9); burst(cat.x, mouthY, "✨", 8); sfx("star"); addPopup(cat.x, mouthY - 60, "星星 +" + pts, "#d99a00"); }
+      else if (it.effect === "heart") {
+        if (lives < 5) lives++;
+        setExpr("love", 0.9); burst(cat.x, mouthY, "💗", 6); sfx("heart");
+        addPopup(cat.x, mouthY - 60, "生命 +1", "#e2557a");
+      }
+    } else {
+      // 不可吃：懲罰
+      combo = 0;
+      score = Math.max(0, score + it.score);
+      var t = now();
+      if (it.effect === "freeze") { setExpr("freeze", 1.6); cat.stunUntil = t + 1.6 * character.stunMul; sfx("freeze"); addPopup(cat.x, mouthY - 60, "凍僵了！不能動", "#3a7bd5"); }
+      else if (it.effect === "shock") { setExpr("shock", 1.1); cat.stunUntil = t + 1.1 * character.stunMul; sfx("shock"); burst(cat.x, mouthY, "⚡", 6); addPopup(cat.x, mouthY - 60, "電擊！ " + it.score, "#b8860b"); }
+      else if (it.effect === "smash") { setExpr("smash", 1.2); cat.stunUntil = t + 1.2 * character.stunMul; cat.squash = 1; sfx("smash"); addPopup(cat.x, mouthY - 60, "被砸扁了！ " + it.score, "#8a5a2b"); }
+      else if (it.effect === "faint") {
+        setExpr("faint", 2.2); cat.stunUntil = t + 2.2 * character.stunMul; lives--; sfx("faint");
+        addPopup(cat.x, mouthY - 60, it.label + " 昏倒！生命 -1", "#c0392b");
+        if (lives <= 0) { gameOver(); }
+      }
+      else if (it.effect === "spicy") { setExpr("spicy", 2.0); cat.spicyUntil = t + 2.0; sfx("spicy"); burst(cat.x, mouthY, "🔥", 5); addPopup(cat.x, mouthY - 60, "好辣！失控加速", "#d35400"); }
+      else if (it.effect === "dizzy") { setExpr("dizzy", 1.4); cat.stunUntil = t + 0.8 * character.stunMul; sfx("dizzy"); addPopup(cat.x, mouthY - 60, "臭暈了… " + it.score, "#5a7d4f"); }
+    }
+  }
+
+  function checkLevelUp() {
+    while (score >= level * LEVEL_STEP) {
+      level++;
+      bannerText = "⬆️ Level " + level + "！";
+      bannerUntil = now() + 1.8;
+      sfx("star");
+      burst(cat.x, MOUTH_Y - 40, "🎉", 8);
+      if (level === 2) addPopup(W / 2, 210, "新威脅：電池・辣椒", "#c0392b");
+      if (level === 3) addPopup(W / 2, 210, "新威脅：洋蔥・巧克力・臭襪子", "#c0392b");
+    }
+  }
+
+  function update(dt) {
+    if (state !== "playing" || paused) return;
+    elapsed += dt;
+    var t = now();
+    if (t > cat.exprUntil && cat.expr !== "normal") cat.expr = "normal";
+    if (cat.squash > 0) cat.squash = Math.max(0, cat.squash - dt * 1.4);
+
+    // movement
+    var stunned = t < cat.stunUntil;
+    var spicy = t < cat.spicyUntil;
+    var prevX = cat.x;
+    if (!stunned) {
+      var dir = 0;
+      if (keys.left) dir -= 1;
+      if (keys.right) dir += 1;
+      if (dir !== 0) {
+        cat.x += dir * character.speed * 0.55 * (spicy ? 1.5 : 1) * dt;
+        cat.targetX = cat.x;
+      } else {
+        // Pointer follow with per-character speed cap: 1:1 for normal moves
+        // (no lag), but a fast flick across the screen is capped per cat,
+        // so Xiancao (1550) crosses instantly while Fenyuan (740) trails.
+        var dx = cat.targetX - cat.x;
+        var step = character.speed * (spicy ? 1.5 : 1) * dt;
+        cat.x += Math.abs(dx) <= step ? dx : Math.sign(dx) * step;
+      }
+      if (spicy) cat.x += Math.sin(elapsed * 22) * 140 * dt; // 失控亂竄
+      cat.x = Math.max(48, Math.min(W - 48, cat.x));
+    }
+    cat.vx = dt > 0 ? (cat.x - prevX) / dt : 0;
+    if (Math.abs(cat.vx) > 650 && Math.random() < 0.7) {
+      particles.push({ x: cat.x - Math.sign(cat.vx) * 34, y: GROUND - 60 + Math.random() * 40,
+        vx: -cat.vx * 0.25, vy: 0, t: 0, life: 0.32, e: "💨", size: 15 });
+    }
+
+    // spawning: faster and denser over time
+    spawnTimer -= dt;
+    var interval = Math.max(0.38, 1.05 - elapsed * 0.006 - (level - 1) * 0.09);
+    if (spawnTimer <= 0) {
+      spawnTimer = interval * (0.7 + Math.random() * 0.6);
+      var def = pickItem();
+      if (def.effect === "heart" && lives >= 5) def = CATALOG[13]; // star instead
+      items.push({
+        def: def, x: 36 + Math.random() * (W - 72), y: -40,
+        vy: (150 + Math.random() * 90 + Math.min(150, elapsed * 1.8)) * (1 + (level - 1) * 0.13),
+        rot: (Math.random() - 0.5) * 0.6, vr: (Math.random() - 0.5) * 1.6
+      });
+    }
+
+    // items fall / catch / miss
+    var mouthY = MOUTH_Y;
+    for (var i = items.length - 1; i >= 0; i--) {
+      var it = items[i];
+      it.y += it.vy * dt; it.rot += it.vr * dt;
+      var dx2 = Math.abs(it.x - cat.x);
+      if (it.y > mouthY - 22 && it.y < mouthY + 38 && dx2 < character.catchHalf) {
+        catchItem(it.def); checkLevelUp();
+        items.splice(i, 1);
+        if (state !== "playing") return;
+        continue;
+      }
+      if (it.y > GROUND + 6) {
+        if ((it.def.cat === "fav" || it.def.cat === "food") && character.id !== "fenyuan") {
+          if (combo >= 5) addPopup(it.x, GROUND - 30, "連擊中斷", "#999");
+          combo = 0;
+        }
+        burst(it.x, GROUND, "💨", 2);
+        items.splice(i, 1);
+      }
+    }
+
+    // particles & popups
+    for (var j = particles.length - 1; j >= 0; j--) {
+      var p = particles[j]; p.t += dt;
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt;
+      if (p.t > p.life) particles.splice(j, 1);
+    }
+    for (var k = popups.length - 1; k >= 0; k--) {
+      popups[k].t += dt; popups[k].y -= 44 * dt;
+      if (popups[k].t > 1.15) popups.splice(k, 1);
+    }
+  }
+
+  // ---------- Drawing ----------
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawBackground() {
+    var palettes = [
+      ["#fdf3df", "#f7e3bd", "#eed3a3"], ["#e8f4e2", "#cfe8c0", "#b5d69c"],
+      ["#e2ecfa", "#c3d7f2", "#a3c0e8"], ["#fbe4ec", "#f6c3d4", "#eda3bd"],
+      ["#efe6fa", "#dcc8f2", "#c4a3e8"], ["#fdeeda", "#f8d3a3", "#f0b978"]
+    ];
+    var pal = palettes[(level - 1) % palettes.length];
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, pal[0]); g.addColorStop(0.75, pal[1]); g.addColorStop(1, pal[2]);
+    if (now() < feverUntil) { /* fever handled by overlay below */ }
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    // wall dots
+    ctx.fillStyle = "rgba(214,178,116,0.35)";
+    for (var y = 40; y < GROUND - 40; y += 64)
+      for (var x = 32; x < W; x += 64) { ctx.beginPath(); ctx.arc(x + ((y / 64) % 2) * 32, y, 5, 0, 7); ctx.fill(); }
+    // floor
+    ctx.fillStyle = "#d9b078"; ctx.fillRect(0, GROUND, W, H - GROUND);
+    ctx.fillStyle = "#c79f5f"; ctx.fillRect(0, GROUND, W, 6);
+    if (now() < feverUntil && state === "playing") {
+      ctx.fillStyle = "rgba(255,170,0," + (0.10 + Math.sin(elapsed * 10) * 0.05) + ")";
+      ctx.fillRect(0, 0, W, H);
+    }
+    // rug
+    ctx.fillStyle = "rgba(226,85,122,0.25)";
+    ctx.beginPath(); ctx.ellipse(W / 2, GROUND + 34, 190, 22, 0, 0, 7); ctx.fill();
+  }
+
+  function drawCat() {
+    var t = elapsed;
+    var expr = state === "over" ? "faint" : cat.expr;
+    var x = cat.x, baseY = GROUND;
+    var bob = Math.sin(t * 6) * 2;
+    var squashY = 1 - cat.squash * 0.45, squashX = 1 + cat.squash * 0.35;
+    var faint = expr === "faint";
+    var shake = (expr === "shock" || expr === "freeze") ? (Math.random() - 0.5) * 5 : 0;
+
+    ctx.save();
+    ctx.translate(x + shake, baseY);
+    if (faint) ctx.rotate(-0.5);
+    ctx.rotate(Math.max(-0.14, Math.min(0.14, (cat.vx || 0) * 0.00022))); // lean into movement
+    ctx.scale(squashX * 0.74 * character.slim, squashY * 0.74);
+    var C = character;
+
+    // tail
+    ctx.strokeStyle = C.furDark; ctx.lineWidth = 17; ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(44, -26);
+    ctx.quadraticCurveTo(96, -34 + Math.sin(t * 4) * 8, 92, -88 + Math.sin(t * 4 + 1) * 10);
+    ctx.stroke();
+    ctx.strokeStyle = C.fur; ctx.lineWidth = 12;
+    ctx.beginPath();
+    ctx.moveTo(44, -26);
+    ctx.quadraticCurveTo(96, -34 + Math.sin(t * 4) * 8, 92, -88 + Math.sin(t * 4 + 1) * 10);
+    ctx.stroke();
+
+    // body: fluffy cream blob
+    var bodyGrad = ctx.createRadialGradient(0, -70, 10, 0, -55, 85);
+    bodyGrad.addColorStop(0, C.furLight); bodyGrad.addColorStop(1, C.furDark);
+    ctx.fillStyle = expr === "freeze" ? "#cfe4f5" : (expr === "dizzy" ? "#e6ecc9" : bodyGrad);
+    ctx.beginPath(); ctx.ellipse(0, -52 + bob, 62, 56, 0, 0, 7); ctx.fill();
+    // fur scallops
+    ctx.fillStyle = expr === "freeze" ? "#bcd8f0" : C.fur;
+    for (var a = 0; a < Math.PI * 2; a += 0.5) {
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * 56, -52 + bob + Math.sin(a) * 50, 13, 0, 7);
+      ctx.fill();
+    }
+    // belly
+    ctx.fillStyle = C.belly;
+    ctx.beginPath(); ctx.ellipse(0, -38 + bob, 36, 34, 0, 0, 7); ctx.fill();
+    // feet (Fenyuan: white socks)
+    ctx.fillStyle = C.socks ? "#ffffff" : C.fur;
+    ctx.beginPath(); ctx.ellipse(-34, -6, 20, 11, 0, 0, 7); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(34, -6, 20, 11, 0, 0, 7); ctx.fill();
+
+    // head
+    var hy = -128 + bob;
+    // ears
+    ctx.fillStyle = expr === "freeze" ? "#bcd8f0" : C.fur;
+    [[-38, -1], [38, 1]].forEach(function (s) {
+      ctx.beginPath();
+      ctx.moveTo(s[0] - 16, hy - 26);
+      ctx.lineTo(s[0] + s[1] * 4, hy - 62 * C.earTall);
+      ctx.lineTo(s[0] + 20, hy - 22);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = "#f6c6c6";
+      ctx.beginPath();
+      ctx.moveTo(s[0] - 7, hy - 30);
+      ctx.lineTo(s[0] + s[1] * 3, hy - 52 * C.earTall);
+      ctx.lineTo(s[0] + 11, hy - 27);
+      ctx.closePath(); ctx.fill();
+      ctx.fillStyle = expr === "freeze" ? "#bcd8f0" : C.fur;
+    });
+    // shock: spiky fur
+    if (expr === "shock") {
+      ctx.strokeStyle = C.furDark; ctx.lineWidth = 4;
+      for (var s2 = 0; s2 < 14; s2++) {
+        var ang = (s2 / 14) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ang) * 48, hy + Math.sin(ang) * 44);
+        ctx.lineTo(Math.cos(ang) * 66, hy + Math.sin(ang) * 62);
+        ctx.stroke();
+      }
+    }
+    ctx.fillStyle = expr === "freeze" ? "#dceefb" : (expr === "dizzy" ? "#eef2d4" : C.furLight);
+    ctx.beginPath(); ctx.ellipse(0, hy, 54, 48, 0, 0, 7); ctx.fill();
+    // cheek fluff
+    ctx.fillStyle = expr === "freeze" ? "#cfe4f5" : C.fur;
+    [-50, 50].forEach(function (cx) {
+      ctx.beginPath(); ctx.arc(cx, hy + 16, 17, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.arc(cx * 0.92, hy + 34, 14, 0, 7); ctx.fill();
+    });
+    // forehead stripes (faint)
+    ctx.strokeStyle = "rgba(201,164,106,0.55)"; ctx.lineWidth = 4; ctx.lineCap = "round";
+    [-16, 0, 16].forEach(function (sx) {
+      ctx.beginPath(); ctx.moveTo(sx, hy - 44); ctx.lineTo(sx, hy - 32); ctx.stroke();
+    });
+
+    if (C.muzzleWhite) {
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.ellipse(0, hy + 22, 26, 20, 0, 0, 7); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(0, hy + 2, 9, 16, 0, 0, 7); ctx.fill(); // nose bridge patch
+    }
+    // eyes by expression
+    var ey = hy - 4, ex = 22;
+    ctx.lineWidth = 4; ctx.strokeStyle = "#5a4632";
+    function eyeNormal(cx) {
+      ctx.fillStyle = C.eye;
+      ctx.beginPath(); ctx.arc(cx, ey, 11, 0, 7); ctx.fill();
+      ctx.fillStyle = "#33261a";
+      ctx.beginPath(); ctx.ellipse(cx, ey, 4.5, 8, 0, 0, 7); ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.beginPath(); ctx.arc(cx - 3, ey - 4, 2.6, 0, 7); ctx.fill();
+    }
+    function eyeArc(cx, flip) { // happy closed
+      ctx.beginPath();
+      if (flip) ctx.arc(cx, ey - 4, 10, Math.PI * 1.1, Math.PI * 1.9);
+      else ctx.arc(cx, ey + 4, 10, Math.PI * 0.1, Math.PI * 0.9);
+      ctx.stroke();
+    }
+    function eyeHeart(cx) {
+      ctx.fillStyle = "#e2557a";
+      ctx.save(); ctx.translate(cx, ey); ctx.scale(1, 1);
+      ctx.beginPath();
+      ctx.moveTo(0, 9);
+      ctx.bezierCurveTo(-14, -3, -8, -14, 0, -6);
+      ctx.bezierCurveTo(8, -14, 14, -3, 0, 9);
+      ctx.fill(); ctx.restore();
+    }
+    function eyeSpiral(cx) {
+      ctx.beginPath();
+      for (var a2 = 0; a2 < Math.PI * 5; a2 += 0.35) {
+        var r = a2 * 1.5, px = cx + Math.cos(a2) * r, py = ey + Math.sin(a2) * r;
+        if (a2 === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    }
+    function eyeX(cx) {
+      ctx.beginPath();
+      ctx.moveTo(cx - 8, ey - 8); ctx.lineTo(cx + 8, ey + 8);
+      ctx.moveTo(cx + 8, ey - 8); ctx.lineTo(cx - 8, ey + 8);
+      ctx.stroke();
+    }
+    function eyeStar(cx) {
+      ctx.fillStyle = "#d99a00";
+      ctx.save(); ctx.translate(cx, ey);
+      ctx.beginPath();
+      for (var i2 = 0; i2 < 10; i2++) {
+        var r2 = i2 % 2 ? 5 : 12, a3 = (i2 / 10) * Math.PI * 2 - Math.PI / 2;
+        var px2 = Math.cos(a3) * r2, py2 = Math.sin(a3) * r2;
+        if (i2 === 0) ctx.moveTo(px2, py2); else ctx.lineTo(px2, py2);
+      }
+      ctx.closePath(); ctx.fill(); ctx.restore();
+    }
+    if (expr === "love") { eyeHeart(-ex); eyeHeart(ex); }
+    else if (expr === "star") { eyeStar(-ex); eyeStar(ex); }
+    else if (expr === "happy") { eyeArc(-ex, true); eyeArc(ex, true); }
+    else if (expr === "meh") {
+      eyeNormal(-ex); eyeNormal(ex);
+      ctx.fillStyle = expr === "freeze" ? "#dceefb" : C.furLight;
+      ctx.fillRect(-ex - 12, ey - 13, 24, 11); ctx.fillRect(ex - 12, ey - 13, 24, 11);
+      ctx.strokeStyle = "#5a4632";
+      ctx.beginPath(); ctx.moveTo(-ex - 11, ey - 2); ctx.lineTo(-ex + 11, ey - 2);
+      ctx.moveTo(ex - 11, ey - 2); ctx.lineTo(ex + 11, ey - 2); ctx.stroke();
+    }
+    else if (expr === "dizzy" || expr === "smash") { eyeSpiral(-ex); eyeSpiral(ex); }
+    else if (expr === "faint") { eyeX(-ex); eyeX(ex); }
+    else if (expr === "shock" || expr === "spicy") {
+      [-ex, ex].forEach(function (cx) {
+        ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(cx, ey, 12, 0, 7); ctx.fill();
+        ctx.fillStyle = "#33261a"; ctx.beginPath(); ctx.arc(cx, ey, 4, 0, 7); ctx.fill();
+      });
+    }
+    else { eyeNormal(-ex); eyeNormal(ex); } // normal / freeze: amber eyes, Muchi signature
+
+    // nose + mouth + tongue (Muchi: small flat pink nose, droopy mouth, wide tongue center)
+    ctx.fillStyle = C.nose;
+    ctx.beginPath(); ctx.ellipse(0, hy + 12, 6, 4.2, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = "#8a6a4a"; ctx.lineWidth = 3;
+    var my = hy + 22;
+    if (expr === "love" || expr === "happy" || expr === "star") {
+      ctx.fillStyle = "#a04a52";
+      ctx.beginPath(); ctx.ellipse(0, my + 4, 13, 11, 0, 0, Math.PI); ctx.fill();
+      ctx.fillStyle = "#f28ba0";
+      ctx.beginPath(); ctx.ellipse(0, my + 11, 8, 5, 0, 0, Math.PI); ctx.fill();
+    } else if (expr === "shock" || expr === "spicy") {
+      ctx.fillStyle = "#a04a52";
+      ctx.beginPath(); ctx.ellipse(0, my + 6, 9, 12, 0, 0, 7); ctx.fill();
+      if (expr === "spicy") { // fire breath
+        ctx.font = "30px serif"; ctx.textAlign = "center";
+        ctx.fillText("🔥", 0, my + 44 + Math.sin(t * 30) * 3);
+      }
+    } else if (expr === "faint") {
+      ctx.beginPath(); ctx.moveTo(-10, my + 4); ctx.quadraticCurveTo(0, my - 2, 10, my + 4); ctx.stroke();
+      ctx.fillStyle = "#f28ba0"; // tongue flops to the side
+      roundRect(6, my + 2, 20, 10, 5); ctx.fill();
+    } else if (expr === "freeze") {
+      ctx.beginPath(); // chattering teeth zigzag
+      for (var z = 0; z <= 6; z++) {
+        var zx = -15 + z * 5, zy = my + 4 + (z % 2 ? 4 : -2);
+        if (z === 0) ctx.moveTo(zx, zy); else ctx.lineTo(zx, zy);
+      }
+      ctx.stroke();
+    } else {
+      // droopy mouth + wide tongue sticking out center (signature)
+      ctx.beginPath();
+      ctx.moveTo(0, hy + 16); ctx.lineTo(0, my);
+      ctx.moveTo(0, my); ctx.quadraticCurveTo(-9, my + 6, -15, my + 1);
+      ctx.moveTo(0, my); ctx.quadraticCurveTo(9, my + 6, 15, my + 1);
+      ctx.stroke();
+      if (C.tongue) {
+        ctx.fillStyle = "#f28ba0";
+        roundRect(-8, my + 3, 16, 15, 7); ctx.fill();
+        ctx.strokeStyle = "rgba(192,90,110,0.7)"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(0, my + 6); ctx.lineTo(0, my + 15); ctx.stroke();
+      }
+    }
+    // whiskers
+    ctx.strokeStyle = C.whisker; ctx.lineWidth = 2;
+    [-1, 1].forEach(function (s) {
+      for (var wI = 0; wI < 3; wI++) {
+        ctx.beginPath();
+        ctx.moveTo(s * 26, hy + 12 + wI * 6);
+        ctx.lineTo(s * 58, hy + 6 + wI * 9);
+        ctx.stroke();
+      }
+    });
+    // paws up (catching pose), unless faint
+    if (!faint) {
+      ctx.fillStyle = C.socks ? "#ffffff" : C.furLight;
+      var pawBob = Math.sin(t * 8) * 4;
+      [-46, 46].forEach(function (px) {
+        ctx.beginPath(); ctx.ellipse(px, hy + 52 + pawBob * Math.sign(px), 15, 19, px > 0 ? -0.4 : 0.4, 0, 7); ctx.fill();
+        ctx.fillStyle = "#f6c6c6";
+        ctx.beginPath(); ctx.ellipse(px, hy + 46 + pawBob * Math.sign(px), 7, 9, px > 0 ? -0.4 : 0.4, 0, 7); ctx.fill();
+        ctx.fillStyle = C.socks ? "#ffffff" : C.furLight;
+      });
+    }
+    ctx.restore();
+
+    // overlays in world space
+    if (expr === "freeze") {
+      ctx.fillStyle = "rgba(140,200,245,0.35)";
+      roundRect(x - 58, baseY - 154, 116, 154, 16); ctx.fill();
+      ctx.strokeStyle = "rgba(90,160,220,0.8)"; ctx.lineWidth = 3;
+      roundRect(x - 58, baseY - 154, 116, 154, 16); ctx.stroke();
+      ctx.font = "20px serif"; ctx.textAlign = "center";
+      ctx.fillText("❄️", x - 42, baseY - 130); ctx.fillText("❄️", x + 42, baseY - 88);
+    }
+    if (expr === "shock") {
+      ctx.font = "26px serif"; ctx.textAlign = "center";
+      ctx.fillText("⚡", x - 54, baseY - 112 + Math.sin(t * 40) * 4);
+      ctx.fillText("⚡", x + 54, baseY - 82 + Math.cos(t * 40) * 4);
+    }
+    if (expr === "smash" || expr === "dizzy") {
+      ctx.font = "20px serif"; ctx.textAlign = "center";
+      for (var si = 0; si < 3; si++) {
+        var sa = t * 5 + si * 2.1;
+        ctx.fillText("💫", x + Math.cos(sa) * 36, baseY - 148 + Math.sin(sa) * 8);
+      }
+    }
+    if (expr === "faint") {
+      ctx.fillStyle = "#7a6a9a"; ctx.font = "bold 24px sans-serif"; ctx.textAlign = "center";
+      var zz = (t * 0.9) % 1;
+      ctx.globalAlpha = 1 - zz;
+      ctx.fillText("Z", x + 42, baseY - 134 - zz * 30);
+      ctx.font = "bold 32px sans-serif";
+      ctx.fillText("Z", x + 60, baseY - 148 - zz * 30);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawItems() {
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    items.forEach(function (it) {
+      ctx.save();
+      ctx.translate(it.x, it.y); ctx.rotate(it.rot);
+      // soft shadow bubble so items read clearly
+      ctx.fillStyle = it.def.cat === "bad" ? "rgba(255,210,200,0.75)" :
+                      it.def.cat === "fav" ? "rgba(255,225,235,0.85)" : "rgba(255,255,255,0.65)";
+      ctx.beginPath(); ctx.arc(0, 0, 27, 0, 7); ctx.fill();
+      ctx.font = "38px serif";
+      ctx.fillText(it.def.e, 0, 2);
+      ctx.restore();
+    });
+    ctx.textBaseline = "alphabetic";
+  }
+
+  function drawHUD() {
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgba(74,56,38,0.88)";
+    roundRect(12, 12, 196, 58, 12); ctx.fill();
+    ctx.fillStyle = "#fff8ec"; ctx.font = "bold 24px sans-serif";
+    ctx.fillText("分數 " + score, 26, 40);
+    ctx.font = "15px sans-serif"; ctx.fillStyle = "#f0d9ae";
+    ctx.fillText(combo >= 2 ? "連擊 x" + combo : "最佳 " + Math.max(best, score), 26, 62);
+    // level + progress to next level
+    ctx.fillStyle = "rgba(74,56,38,0.88)";
+    roundRect(W / 2 - 62, 12, 124, 58, 12); ctx.fill();
+    ctx.fillStyle = "#fff8ec"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("Lv." + level, W / 2, 38);
+    var prog = Math.max(0, Math.min(1, (score - (level - 1) * LEVEL_STEP) / LEVEL_STEP));
+    ctx.fillStyle = "rgba(255,248,236,0.3)"; roundRect(W / 2 - 48, 48, 96, 10, 5); ctx.fill();
+    ctx.fillStyle = now() < feverUntil ? "#ff9f00" : "#e2557a";
+    if (prog > 0) { roundRect(W / 2 - 48, 48, 96 * prog, 10, 5); ctx.fill(); }
+    if (now() < feverUntil) {
+      ctx.fillStyle = "#ff9f00"; ctx.font = "bold 15px sans-serif";
+      ctx.fillText("FEVER x2", W / 2, 88);
+    }
+    // lives
+    ctx.textAlign = "right"; ctx.font = "24px serif";
+    var hearts = "";
+    for (var i = 0; i < lives; i++) hearts += "❤️";
+    ctx.fillText(hearts || "💔", W - 16, 42);
+    if (paused) {
+      ctx.fillStyle = "rgba(43,33,24,0.55)"; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#fff8ec"; ctx.font = "bold 40px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("暫停中", W / 2, H / 2);
+    }
+  }
+
+  function panel(title, lines, btnText) {
+    ctx.fillStyle = "rgba(43,33,24,0.62)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#fff8ec";
+    roundRect(36, 92, W - 72, 500, 20); ctx.fill();
+    ctx.fillStyle = "#4a3826"; ctx.textAlign = "center";
+    ctx.font = "bold 34px sans-serif";
+    ctx.fillText(title, W / 2, 152);
+    ctx.font = "17px sans-serif"; ctx.textAlign = "left";
+    lines.forEach(function (ln, i) { ctx.fillText(ln, 66, 192 + i * 29); });
+    // button
+    ctx.fillStyle = "#e2557a";
+    roundRect(W / 2 - 110, 500, 220, 58, 29); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.font = "bold 24px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText(btnText, W / 2, 538);
+    return { x: W / 2 - 110, y: 500, w: 220, h: 58 };
+  }
+  var menuBtn = null, overBtn = null, charBtns = [], menuReturnBtn = null;
+
+  function draw() {
+    drawBackground();
+    drawItems();
+    drawCat();
+    // particles
+    ctx.textAlign = "center";
+    particles.forEach(function (p) {
+      ctx.globalAlpha = Math.max(0, 1 - p.t / p.life);
+      ctx.font = p.size + "px serif";
+      ctx.fillText(p.e, p.x, p.y);
+    });
+    ctx.globalAlpha = 1;
+    // popups
+    popups.forEach(function (p) {
+      ctx.globalAlpha = Math.max(0, 1 - p.t / 1.15);
+      ctx.font = "bold 19px sans-serif"; ctx.textAlign = "center";
+      ctx.strokeStyle = "rgba(255,248,236,0.9)"; ctx.lineWidth = 4;
+      ctx.strokeText(p.text, p.x, p.y);
+      ctx.fillStyle = p.color; ctx.fillText(p.text, p.x, p.y);
+    });
+    ctx.globalAlpha = 1;
+
+    if (state === "playing" && now() < bannerUntil) {
+      ctx.globalAlpha = Math.min(1, (bannerUntil - now()) / 0.4);
+      ctx.font = "bold 36px sans-serif"; ctx.textAlign = "center";
+      ctx.strokeStyle = "rgba(255,248,236,0.95)"; ctx.lineWidth = 7;
+      ctx.strokeText(bannerText, W / 2, 170);
+      ctx.fillStyle = "#c24a6d"; ctx.fillText(bannerText, W / 2, 170);
+      ctx.globalAlpha = 1;
+    }
+    if (state === "playing") drawHUD();
+    else if (state === "menu") {
+      menuBtn = panel("🐱 吾家吾貓接食物", [
+        "移動貓咪接住食物，躲開不能吃的！",
+        "💗最愛 +30  🍎普通 +10  🥦不愛吃 +5",
+        "⭐星星 +50   ❤️補一條命",
+        "🧊凍僵 🔋電擊 🧱砸扁 🌶️噴火 🧦暈眩",
+        "🧅🍫洋蔥・巧克力有毒，昏倒扣命！",
+        "連擊 15 觸發 FEVER；每 350 分升一級",
+        "👇 先選主角貓，再按開始 👇"
+      ], "開始遊戲");
+      charBtns = CHARACTERS.map(function (c, i) {
+        var bx = 50 + i * 130, by = 384, bw = 122, bh = 100;
+        var sel = character.id === c.id;
+        ctx.fillStyle = sel ? "#e2557a" : "#f7ead0";
+        roundRect(bx, by, bw, bh, 16); ctx.fill();
+        ctx.strokeStyle = sel ? "#b03a5a" : "#cbb894"; ctx.lineWidth = sel ? 4 : 2;
+        roundRect(bx, by, bw, bh, 16); ctx.stroke();
+        // fur color dot with ears = mini cat face
+        ctx.fillStyle = c.fur;
+        ctx.beginPath(); ctx.arc(bx + bw / 2, by + 26, 16, 0, 7); ctx.fill();
+        ctx.beginPath();
+        ctx.moveTo(bx + bw / 2 - 14, by + 16); ctx.lineTo(bx + bw / 2 - 11, by + 2); ctx.lineTo(bx + bw / 2 - 3, by + 12);
+        ctx.moveTo(bx + bw / 2 + 14, by + 16); ctx.lineTo(bx + bw / 2 + 11, by + 2); ctx.lineTo(bx + bw / 2 + 3, by + 12);
+        ctx.fill();
+        ctx.fillStyle = c.eye;
+        ctx.beginPath(); ctx.arc(bx + bw / 2 - 6, by + 25, 2.6, 0, 7); ctx.fill();
+        ctx.beginPath(); ctx.arc(bx + bw / 2 + 6, by + 25, 2.6, 0, 7); ctx.fill();
+        ctx.fillStyle = sel ? "#ffffff" : "#4a3826";
+        ctx.textAlign = "center";
+        ctx.font = "bold 23px sans-serif";
+        ctx.fillText((sel ? "✓ " : "") + c.name, bx + bw / 2, by + 60);
+        ctx.font = "12.5px sans-serif";
+        ctx.fillText(c.trait1, bx + bw / 2, by + 78);
+        ctx.fillText(c.trait2, bx + bw / 2, by + 94);
+        return { x: bx, y: by, w: bw, h: bh, c: c };
+      });
+    } else if (state === "over") {
+      overBtn = panel("麻糬吃撐了…", [
+        "",
+        "最終分數：" + score,
+        "最佳分數：" + best,
+        "主角：" + character.name + "　到達等級：Lv." + level,
+        "最高連擊：x" + bestCombo,
+        "共接住：" + caught + " 個",
+        "",
+        score >= best && score > 0 ? "🎉 新紀錄！" : "再接再厲，麻糬還餓著呢。",
+        "",
+        "小知識：洋蔥和巧克力",
+        "對真正的貓有毒，千萬別餵！"
+      ], "再玩一次");
+      ctx.fillStyle = "#fff8ec";
+      roundRect(W / 2 - 110, 606, 220, 50, 25); ctx.fill();
+      ctx.fillStyle = "#4a3826"; ctx.font = "bold 20px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("換主角貓", W / 2, 638);
+      menuReturnBtn = { x: W / 2 - 110, y: 606, w: 220, h: 50 };
+    }
+  }
+
+  function frame(ts) {
+    var dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
+    lastTs = ts;
+    if (state === "menu" || state === "over") elapsed += dt; // keep idle animation alive
+    update(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  // ---------- Input ----------
+  function canvasPos(ev) {
+    var r = canvas.getBoundingClientRect();
+    var cx = (ev.touches && ev.touches[0]) ? ev.touches[0].clientX : ev.clientX;
+    var cy = (ev.touches && ev.touches[0]) ? ev.touches[0].clientY : ev.clientY;
+    return { x: (cx - r.left) / r.width * W, y: (cy - r.top) / r.height * H };
+  }
+  function inBtn(p, b) { return b && p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h; }
+  canvas.addEventListener("pointermove", function (ev) {
+    var p = canvasPos(ev); cat.targetX = p.x;
+  });
+  canvas.addEventListener("pointerdown", function (ev) {
+    var p = canvasPos(ev);
+    if (state === "menu") {
+      for (var ci = 0; ci < charBtns.length; ci++) {
+        if (inBtn(p, charBtns[ci])) { character = charBtns[ci].c; sfx("food"); return; }
+      }
+      if (inBtn(p, menuBtn)) { startGame(); return; }
+    }
+    if (state === "over") {
+      if (inBtn(p, overBtn)) { startGame(); return; }
+      if (inBtn(p, menuReturnBtn)) { state = "menu"; reset(); return; }
+    }
+    cat.targetX = p.x;
+  });
+  canvas.addEventListener("touchmove", function (ev) { ev.preventDefault(); }, { passive: false });
+  window.addEventListener("keydown", function (ev) {
+    if (ev.key === "ArrowLeft" || ev.key === "a" || ev.key === "A") keys.left = true;
+    if (ev.key === "ArrowRight" || ev.key === "d" || ev.key === "D") keys.right = true;
+    if (state === "menu" && ["1", "2", "3"].indexOf(ev.key) >= 0) {
+      character = CHARACTERS[parseInt(ev.key, 10) - 1]; sfx("food");
+    }
+    if (ev.key === " " || ev.key === "Enter") {
+      if (state === "menu" || state === "over") startGame();
+      else setPaused(!paused);
+      ev.preventDefault();
+    }
+  });
+  window.addEventListener("keyup", function (ev) {
+    if (ev.key === "ArrowLeft" || ev.key === "a" || ev.key === "A") keys.left = false;
+    if (ev.key === "ArrowRight" || ev.key === "d" || ev.key === "D") keys.right = false;
+  });
+
+  var btnPause = document.getElementById("btnPause");
+  var btnMute = document.getElementById("btnMute");
+  var btnRestart = document.getElementById("btnRestart");
+  function updatePauseBtn() { btnPause.textContent = paused ? "繼續" : "暫停"; }
+  function updateMuteBtn() { btnMute.textContent = muted ? "聲音：關" : "聲音：開"; }
+  btnPause.addEventListener("click", function () { setPaused(!paused); });
+  btnMute.addEventListener("click", function () { muted = !muted; updateMuteBtn(); });
+  btnRestart.addEventListener("click", function () { state = "menu"; paused = false; updatePauseBtn(); reset(); });
+
+  sdkReady();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
